@@ -28,6 +28,9 @@
 #include "sensor/calibration/online_mag.h"
 #endif
 #include "connection.h"
+#if defined(CONFIG_BOARD_NRF52_BSIM)
+#include "slime_sim.h"
+#endif
 #include "util.h"
 #include "esb.h"
 #include "relay.h"
@@ -235,6 +238,33 @@ enum sub_packet_type {
 #define SUB_DATA_LEN_MAG 14     /* type 4: q0-q3 + m0-m2 */
 #define SUB_DATA_LEN_RUNTIME 8  /* type 5: remaining runtime estimate */
 
+#if CONFIG_SENSOR_USE_MAGNETOMETER
+/* While fusion reports the field disturbed the magnetometer cannot hold the
+ * heading: act like mag is off in the protocol (INFO status and MAG packets)
+ * so the server falls back to stay-aligned instead of trusting it. The
+ * report clears only after the field stayed undisturbed for the hold.
+ * SENSOR_MAG_DIST_REPORT=n disables the whole behavior. */
+#if CONFIG_SENSOR_MAG_DIST_REPORT
+static int64_t mag_disturbed_until;
+#endif
+
+static bool connection_mag_disturbed(void)
+{
+#if !CONFIG_SENSOR_MAG_DIST_REPORT
+	return false;
+#else
+	if (!sensor_get_mag_available() || !sensor_get_mag_enabled()
+	    || mag_id != SVR_MAG_STATUS_ENABLED) {
+		return false;
+	}
+	if (sensor_fusion_get_mag_dist_detected()) {
+		mag_disturbed_until = k_uptime_get() + CONFIG_SENSOR_MAG_DISTURBED_HOLD_MS;
+	}
+	return k_uptime_get() < mag_disturbed_until;
+#endif
+}
+#endif
+
 /* Fill sub-packet payload (without type/id prefix) into buf, return bytes written */
 static int fill_sub_info(uint8_t *buf, const sensor_data_capture_t *capture)
 {
@@ -252,6 +282,11 @@ static int fill_sub_info(uint8_t *buf, const sensor_data_capture_t *capture)
 #endif
 	buf[6] = imu_id;
 	buf[7] = mag_id;
+#if CONFIG_SENSOR_USE_MAGNETOMETER
+	if (connection_mag_disturbed()) {
+		buf[7] = SVR_MAG_STATUS_DISABLED;
+	}
+#endif
 	sys_put_le16(((BUILD_YEAR - 2020) & 127) << 9 | (BUILD_MONTH & 15) << 5 | (BUILD_DAY & 31), &buf[8]);
 	buf[10] = FW_VERSION_MAJOR & 255;
 	buf[11] = FW_VERSION_MINOR & 255;
@@ -494,6 +529,9 @@ void connection_update_sensor_ids(int imu, int mag)
 
 void connection_update_sensor_data(float *q, float *a)
 {
+#if defined(CONFIG_BOARD_NRF52_BSIM)
+	slime_sim_log_quat(k_ticks_to_us_floor64(k_uptime_ticks()), q);
+#endif
 	// Reject NaN quaternions to prevent sending invalid data to server
 	if (isnan(q[0]) || isnan(q[1]) || isnan(q[2]) || isnan(q[3])) {
 		LOG_WRN("Rejected NaN quaternion");
@@ -1858,7 +1896,12 @@ static int64_t connection_next_deadline_ms(int64_t now)
 			}
 		}
 #if CONFIG_SENSOR_USE_MAGNETOMETER
-		if (sensor_data_snapshot_m_pending(&sensor_data_snapshot)) {
+		/* While the disturbance report suppresses mag packets, m_pending is
+		 * never committed and last_mag_time never advances: including the
+		 * mag deadline here pins it in the past and the wait degenerates
+		 * into a no-wait spin that starves the whole tracker. */
+		if (sensor_data_snapshot_m_pending(&sensor_data_snapshot)
+		    && !connection_mag_disturbed()) {
 			int64_t m_dl = last_mag_time + 100;
 			if (m_dl < deadline) {
 				deadline = m_dl;
@@ -2208,7 +2251,14 @@ static void connection_thread(void)
 		/* In test mode all low-frequency data rides the next target-rate
 		 * packet. Standalone sends would violate the configured ceiling. */
 #if CONFIG_SENSOR_USE_MAGNETOMETER
-		bool mag_due = !in_test_mode && sensor_data_snapshot_m_pending(&sensor_data_snapshot)
+		/* Evaluate the suppression once per iteration: while it holds,
+		 * m_pending is never committed and mag_due would otherwise stay
+		 * true forever, routing this thread through the builder with
+		 * nothing to send and no sleep - a full-CPU spin that starves
+		 * the sensor loop. */
+		bool mag_suppressed = connection_mag_disturbed();
+		bool mag_due = !in_test_mode && !mag_suppressed
+			&& sensor_data_snapshot_m_pending(&sensor_data_snapshot)
 			&& (now - last_mag_time >= 100);
 #endif
 		bool info_due = !in_test_mode && sensor_ids_set && (now - last_info_time >= 100);
@@ -2266,6 +2316,12 @@ static void connection_thread(void)
 				continue;
 			}
 			sensor_data_capture_t capture;
+#if CONFIG_SENSOR_SLOT_SYNC
+			/* late binding: a delayed slot still carries the newest sample */
+			if (quat_ready && !in_test_mode && tdma_is_enabled()) {
+				(void)tdma_wait_for_slot_open(32);
+			}
+#endif
 			sensor_data_snapshot_capture(&sensor_data_snapshot, &capture);
 			quat_ready = stream || (in_test_mode ? test_send_due : (capture.pending & SENSOR_STREAM_QA) != 0);
 #if CONFIG_SENSOR_USE_MAGNETOMETER
@@ -2273,6 +2329,10 @@ static void connection_thread(void)
 				&& (now - last_mag_time >= 100);
 			bool mag_soon = (capture.pending & SENSOR_STREAM_M)
 				&& (now - last_mag_time > 100 - COMPOSITE_LOOKAHEAD_MS);
+			if (mag_suppressed) {
+				mag_due = false;
+				mag_soon = false;
+			}
 #endif
 			bool status_wanted = status_due || status_soon;
 			bool runtime_wanted = runtime_due || runtime_soon;

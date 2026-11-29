@@ -86,6 +86,7 @@ static uint64_t k_uptime_ticks(void) {
 static uint64_t k_ticks_to_ms_floor64(uint64_t ticks) { return ticks / 1000; }
 static uint64_t net_ticks_from_kernel64(uint64_t ticks) { return ticks * 32768 / 1000000; }
 static uint64_t k_ticks_to_us_floor64(uint64_t ticks) { return ticks; }
+static uint64_t k_us_to_ticks_ceil64(uint64_t us) { return us; }
 static void k_sleep(uint64_t us) {
     bool absolute = us >> 63;
     if (absolute) { us &= ~(1ULL << 63); us = us > virtual_us ? us - virtual_us : 0; }
@@ -111,6 +112,8 @@ static bool get_status(int status) { (void)status; return false; }
 static uint32_t tracker_events_deadline(uint32_t now) { return event_pending ? now : UINT32_MAX; }
 static bool test_mode_get(void) { return test_enabled; }
 static bool sensor_data_snapshot_m_pending(const int *unused) { (void)unused; return m_pending; }
+static bool mag_dist_suppressed;
+static bool connection_mag_disturbed(void) { return mag_dist_suppressed; }
 /* The modeled kernel uses microsecond ticks; the network conversion is real. */
 static uint64_t k_ticks_to_us_near64(uint64_t ticks) { return ticks; }
 static uint64_t test_rate_delay_us(uint64_t now) { (void)now; return test_delay_us; }
@@ -157,7 +160,7 @@ static bool tdma_config_get(uint8_t *slot, uint8_t *width, uint16_t *frame) {
 parts += [function(capture, name) for name in
           ("metric_index", "duration_bucket", "phase_bucket", "radio_capture_process")]
 parts += [function(connection, name) for name in ("connection_next_deadline_ms", "connection_idle_wait")]
-start = connection.index("#if CONFIG_SENSOR_USE_MAGNETOMETER\n\t\tbool mag_due =")
+start = connection.index("#if CONFIG_SENSOR_USE_MAGNETOMETER\n\t\t/* Evaluate the suppression")
 end = connection.index("\n\n", start)
 parts += ["static unsigned due_mask(int64_t now) {\n bool in_test_mode = test_mode_get();\n" + connection[start:end] + "\nreturn mag_due | (info_due << 1) | (status_due << 2) | (runtime_due << 3);\n}"]
 parts += [r'''
@@ -181,6 +184,20 @@ static void deadlines(void) {
         connection_idle_wait(deadline);
         assert(observed_wait_us > 0 && due_mask(deadline) == 0);
     }
+    /* Disturbance suppression must gate mag work at the selection gate and
+     * keep the mag deadline out of the wait: m_pending never commits while
+     * suppressed, so honoring either would spin the connection thread. */
+    mag_dist_suppressed = true;
+    m_pending = true;
+    last_mag_time = 0;
+    last_info_time = last_status_time = last_runtime_time = 5000;
+    sensor_ids_set = false;
+    assert(due_mask(5000) == 0);
+    connection_idle_wait(5000);
+    assert(observed_wait_us > 0);
+    mag_dist_suppressed = false;
+    assert(due_mask(5000) == 1);
+    m_pending = false;
     /* Target-rate mode must not emit low-frequency standalone packets. */
     test_enabled = true; test_delay_us = 125;
     m_pending = sensor_ids_set = true;
@@ -304,14 +321,14 @@ static void data_ping_boundary(void) {
                         sync_age = 0; invalidate_on_sleep = false; clock_offset = 0;
                         virtual_us = (tick * 1000000 + 32767) / 32768;
                         uint64_t before = virtual_us;
-                        assert(!tdma_wait_for_data_admission(8));
+                        assert(!tdma_wait_for_data_admission(8, true));
                         assert(virtual_us == before); /* Yield, do not sleep through PING. */
                         assert(tdma_wait_for_ping_window() == TDMA_PING_ADMITTED);
                         assert(receiver_tick() <= target + TDMA_PING_LATE_TOLERANCE_TICKS);
                     }
                     /* Outside the protected frame, data remains admissible. */
                     virtual_us = ((target + 2 * frame_ticks) * 1000000 + 32767) / 32768;
-                    assert(tdma_wait_for_data_admission(8));
+                    assert(tdma_wait_for_data_admission(8, true));
                 }
             }
         }
@@ -333,7 +350,7 @@ static void admission_stall(void) {
         sync_age = age; invalidate_on_sleep = false;
         virtual_us = 1100000;
         uint64_t before = virtual_us;
-        bool admitted = tdma_wait_for_data_admission(reserve);
+        bool admitted = tdma_wait_for_data_admission(reserve, true);
         if (tdma_admission_stalled()) {
             assert(!admitted && virtual_us == before);
         }
@@ -373,11 +390,11 @@ static void receiver_clock_rollover(void) {
     set_receiver_tick(1122);
     clock_offset = 0x80000000U;
     assert(receiver_tick() == 2147484770U);
-    bool admitted = tdma_wait_for_data_admission(8);
+    bool admitted = tdma_wait_for_data_admission(8, true);
     assert(!admitted || receiver_tick() != 2147484770U);
     configure(3, 48, 2);
     set_receiver_tick(2147484770U);
-    assert(tdma_wait_for_data_admission(8));
+    assert(tdma_wait_for_data_admission(8, true));
     assert(receiver_tick() == 2147484770U);
 
     unsigned crossing_pings = 0, eligible_data = 0;
@@ -416,7 +433,7 @@ static void receiver_clock_rollover(void) {
                     bool own_ping;
                     if (!tdma_data_frame_guarded(previous, &config, &own_ping)) {
                         set_receiver_tick((uint32_t)start);
-                        assert(tdma_wait_for_data_admission(8));
+                        assert(tdma_wait_for_data_admission(8, true));
                         assert(receiver_tick() == (uint32_t)start);
                         ++eligible_data;
                     }
